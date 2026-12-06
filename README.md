@@ -6,6 +6,37 @@
 
 
 
+Merge queue CI
+--------------
+
+The `master` merge queue validates the combined queue commit with the existing
+Bazel workflow. Ordinary pull requests still run Azure's parser sanitizer tests
+and Debian package build, and Bazel remains optional for pull requests.
+
+Azure also triggers on `gh-readonly-queue/master/*`. On those refs, the agentless
+`merge_queue` job acknowledges the commit so the existing required
+`Azure.sonic-bmp` check can complete successfully. The `parser_tests` and `build`
+jobs are skipped, without installing dependencies or downloading artifacts.
+
+The GitHub Actions `Bazel merge queue` check succeeds immediately on pull requests
+without waiting for their optional Bazel run. On merge groups, it requires the
+reused Bazel workflow to succeed; failures, cancellations, or skipped builds fail
+the gate. Queue Bazel runs have a 60-minute timeout; other runs retain the default
+six-hour limit.
+
+After this change is merged, a repository administrator must configure `master`:
+
+1. Keep the existing required `Azure.sonic-bmp` check from Azure Pipelines.
+2. Add `Bazel merge queue` from GitHub Actions as a required status check, not
+   the internal `bazel` job. Do not require `Redis collector (Trixie amd64)`,
+   which would also make Bazel mandatory on pull requests.
+3. Enable **Require merge queue**. Start with squash merging, build concurrency
+   1, minimum/maximum merge size 1, a 90-minute status-check timeout, and
+   **Only merge non-failing pull requests** enabled.
+
+The workflow changes do not modify repository settings. Validate a real
+merge-group run after enabling the queue.
+
 Open BGP Monitoring Protocol (OpenBMP) Collection Framework
 ===========================================================
 ![Build Status](http://build-jenkins.openbmp.org/buildStatus/icon?job=openbmp-server-ubuntu-trusty)
