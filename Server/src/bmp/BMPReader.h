@@ -41,6 +41,7 @@ public:
         AddPathDataContainer add_path_capability;               ///< Stores data about Add Path capability
         string peer_group;                                      ///< Peer group name of defined
 	bool endOfRIB;						///< Indicates if End-Of-RIB marker is received
+        bool add_path_mismatch_logged = false;                  ///< Rate-limits Add-Path fallback notice per peer
     };
 
 

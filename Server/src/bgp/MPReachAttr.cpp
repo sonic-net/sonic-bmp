@@ -182,7 +182,8 @@ void MPReachAttr::parseAfi_IPv4IPv6(bool isIPv4, mp_reach_nlri &nlri, UpdateMsg:
             parsed_data.attrs[ATTR_TYPE_NEXT_HOP] = std::string(ip_char);
 
             // Data is an IP address - parse the address and save it
-            parseNlriData_IPv4IPv6(isIPv4, nlri.nlri_data, nlri.nlri_len, peer_info, parsed_data.advertised);
+            parseNlriData_IPv4IPv6(isIPv4, nlri.nlri_data, nlri.nlri_len, peer_info, parsed_data.advertised,
+                                   logger, peer_addr);
             break;
 
         case bgp::BGP_SAFI_NLRI_LABEL:
@@ -230,6 +231,35 @@ void MPReachAttr::parseAfi_IPv4IPv6(bool isIPv4, mp_reach_nlri &nlri, UpdateMsg:
     }
 }
 
+bool MPReachAttr::validateNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
+                                               bool with_add_path) {
+    if (data == NULL or len == 0)
+        return false;
+
+    const u_char max_prefix_bits = isIPv4 ? 32 : 128;
+    size_t offset = 0;
+
+    while (offset < len) {
+        if (with_add_path) {
+            if ((len - offset) < 5)
+                return false;
+            offset += 4;
+        }
+
+        const u_char prefix_len = data[offset++];
+        if (prefix_len > max_prefix_bits)
+            return false;
+
+        const size_t addr_bytes = (prefix_len + 7) / 8;
+        if (addr_bytes > (len - offset))
+            return false;
+
+        offset += addr_bytes;
+    }
+
+    return offset == len;
+}
+
 /**
  * Parses mp_reach_nlri and mp_unreach_nlri (IPv4/IPv6)
  *
@@ -241,10 +271,14 @@ void MPReachAttr::parseAfi_IPv4IPv6(bool isIPv4, mp_reach_nlri &nlri, UpdateMsg:
  * \param [in]   len                    Length of the data in bytes to be read
  * \param [in]   peer_info              Persistent Peer info pointer
  * \param [out]  prefixes               Reference to a list<prefix_tuple> to be updated with entries
+ * \param [in]   logger                 Optional logger for mismatch/malformed notices
+ * \param [in]   peer_addr              Optional peer address string for logging
  */
 void MPReachAttr::parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len,
                                          BMPReader::peer_info * peer_info,
-                                         std::list<bgp::prefix_tuple> &prefixes) {
+                                         std::list<bgp::prefix_tuple> &prefixes,
+                                         Logger *logger,
+                                         const std::string &peer_addr) {
     u_char            ip_raw[16];
     char              ip_char[40];
     u_char            addr_bytes;
@@ -257,8 +291,38 @@ void MPReachAttr::parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len
     tuple.type = isIPv4 ? bgp::PREFIX_UNICAST_V4 : bgp::PREFIX_UNICAST_V6;
     tuple.isIPv4 = isIPv4;
 
-    bool add_path_enabled = peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
-                                                                            bgp::BGP_SAFI_UNICAST);
+    bool add_path_enabled = peer_info != NULL and
+        peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
+                                                        bgp::BGP_SAFI_UNICAST);
+
+    // Pre-parse whole-buffer exact-framing validation before emitting any prefix.
+    // Some BMP senders (e.g. FRR) advertise Add-Path in Peer-Up OPENs while omitting
+    // 4-byte path_id in Route-Monitoring UPDATEs; fall back cleanly when non-Add-Path
+    // framing lands on exact offset == len.
+    if (add_path_enabled) {
+        if (not validateNlriFraming_IPv4IPv6(isIPv4, data, len, true)) {
+            if (validateNlriFraming_IPv4IPv6(isIPv4, data, len, false)) {
+                if (logger != NULL and not peer_info->add_path_mismatch_logged) {
+                    LOG_NOTICE("%s: Peer negotiated Add-Path for %s unicast but sent non-Add-Path NLRI; falling back to non-Add-Path framing",
+                               peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6");
+                    peer_info->add_path_mismatch_logged = true;
+                }
+                add_path_enabled = false;
+            } else {
+                if (logger != NULL) {
+                    LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u) failing both Add-Path and non-Add-Path framing",
+                               peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
+                }
+                return;
+            }
+        }
+    } else if (not validateNlriFraming_IPv4IPv6(isIPv4, data, len, false)) {
+        if (logger != NULL) {
+            LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u)",
+                       peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
+        }
+        return;
+    }
 
     const u_char max_prefix_bits = isIPv4 ? 32 : 128;
 
@@ -453,7 +517,7 @@ inline uint16_t MPReachAttr::decodeLabel(u_char *data, uint16_t len, std::string
     u_char *data_ptr = data;
 
     // the label is 3 octets long
-    while (read_size <= len)
+    while (read_size + 3 <= len)
     {
         bzero(&label, sizeof(label));
 

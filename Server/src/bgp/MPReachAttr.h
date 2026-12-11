@@ -70,6 +70,19 @@ public:
     void parseReachNlriAttr(int attr_len, u_char *data, UpdateMsg::parsed_update_data &parsed_data);
 
     /**
+     * Validates that an IPv4/IPv6 NLRI buffer frames cleanly to its exact length
+     *
+     * \param [in]   isIPv4                     True for IPv4 (max 32 bits), false for IPv6 (max 128 bits)
+     * \param [in]   data                       Pointer to the start of the NLRI buffer
+     * \param [in]   len                        Length of the NLRI buffer in bytes
+     * \param [in]   with_add_path              Whether each entry starts with a 4-byte Add-Path ID
+     *
+     * \returns true if the buffer parses cleanly and lands on exact offset == len
+     */
+    static bool validateNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
+                                             bool with_add_path);
+
+    /**
      * Parses mp_reach_nlri and mp_unreach_nlri (IPv4/IPv6)
      *
      * \details
@@ -80,10 +93,14 @@ public:
      * \param [in]   len                        Length of the data in bytes to be read
      * \param [in]   peer_info                  Persistent Peer info pointer
      * \param [out]  prefixes                   Reference to a list<prefix_tuple> to be updated with entries
+     * \param [in]   logger                     Optional logger for mismatch/malformed notices
+     * \param [in]   peer_addr                  Optional peer address string for logging
      */
     static void parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len,
                                        BMPReader::peer_info *peer_info,
-                                       std::list<bgp::prefix_tuple> &prefixes);
+                                       std::list<bgp::prefix_tuple> &prefixes,
+                                       Logger *logger = NULL,
+                                       const std::string &peer_addr = "");
 
     /**
      * Parses mp_reach_nlri and mp_unreach_nlri (IPv4/IPv6)

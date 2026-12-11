@@ -185,6 +185,34 @@ void UpdateMsg::parseNlriData_v4(u_char *data, uint16_t len, std::list<bgp::pref
     tuple.type = bgp::PREFIX_UNICAST_V4;
     tuple.isIPv4 = true;
 
+    bool add_path_enabled = peer_info != NULL and
+        peer_info->add_path_capability.isAddPathEnabled(bgp::BGP_AFI_IPV4, bgp::BGP_SAFI_UNICAST);
+
+    if (add_path_enabled) {
+        if (not MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, true)) {
+            if (MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, false)) {
+                if (logger != NULL and not peer_info->add_path_mismatch_logged) {
+                    LOG_NOTICE("%s: rtr=%s: Peer negotiated Add-Path for IPv4 unicast but sent non-Add-Path NLRI; falling back to non-Add-Path framing",
+                               peer_addr.c_str(), router_addr.c_str());
+                    peer_info->add_path_mismatch_logged = true;
+                }
+                add_path_enabled = false;
+            } else {
+                if (logger != NULL) {
+                    LOG_NOTICE("%s: rtr=%s: Rejecting malformed IPv4 unicast NLRI (len=%u) failing both Add-Path and non-Add-Path framing",
+                               peer_addr.c_str(), router_addr.c_str(), len);
+                }
+                return;
+            }
+        }
+    } else if (not MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, false)) {
+        if (logger != NULL) {
+            LOG_NOTICE("%s: rtr=%s: Rejecting malformed IPv4 unicast NLRI (len=%u)",
+                       peer_addr.c_str(), router_addr.c_str(), len);
+        }
+        return;
+    }
+
     // Loop through all prefixes
     for (size_t read_size=0; read_size < len; read_size++) {
 
@@ -192,16 +220,20 @@ void UpdateMsg::parseNlriData_v4(u_char *data, uint16_t len, std::list<bgp::pref
         bzero(tuple.prefix_bin, sizeof(tuple.prefix_bin));
 
         // Parse add-paths if enabled
-        if (peer_info->add_path_capability.isAddPathEnabled(bgp::BGP_AFI_IPV4, bgp::BGP_SAFI_UNICAST)
-                and (len - read_size) >= 4) {
+        if (add_path_enabled and (len - read_size) >= 4) {
             memcpy(&tuple.path_id, data, 4);
             bgp::SWAP_BYTES(&tuple.path_id);
             data += 4; read_size += 4;
+            if (read_size >= len)
+                break;
         } else
             tuple.path_id = 0;
 
         // set the address in bits length
         tuple.len = *data++;
+
+        if (tuple.len > 32)
+            break;
 
         // Figure out how many bytes the bits requires
         addr_bytes = tuple.len / 8;
@@ -211,7 +243,7 @@ void UpdateMsg::parseNlriData_v4(u_char *data, uint16_t len, std::list<bgp::pref
         SELF_DEBUG("%s: rtr=%s: Reading NLRI data prefix bits=%d bytes=%d", peer_addr.c_str(),
                     router_addr.c_str(), tuple.len, addr_bytes);
 
-        if (addr_bytes <= 4) {
+        if (addr_bytes <= sizeof(ipv4_raw) and static_cast<size_t>(addr_bytes) <= (len - read_size - 1)) {
             memcpy(ipv4_raw, data, addr_bytes);
             read_size += addr_bytes;
             data += addr_bytes;
@@ -228,9 +260,10 @@ void UpdateMsg::parseNlriData_v4(u_char *data, uint16_t len, std::list<bgp::pref
             // Add tuple to prefix list
             prefixes.push_back(tuple);
 
-        } else if (addr_bytes > 4) {
-            LOG_NOTICE("%s: rtr=%s: NRLI v4 address is larger than 4 bytes bytes=%d len=%d",
+        } else {
+            LOG_NOTICE("%s: rtr=%s: NLRI v4 prefix bounds check failed bytes=%d len=%d",
                        peer_addr.c_str(), router_addr.c_str(), addr_bytes, tuple.len);
+            break;
         }
     }
 }

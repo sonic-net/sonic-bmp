@@ -467,21 +467,57 @@ int main(int argc, char **argv) {
         bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
             false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
         check(prefixes.size() == 1 && prefixes.front().len == 128 &&
+                  prefixes.front().path_id == 0 &&
                   prefixes.front().prefix == "2603:10e2:400::1",
               "Valid IPv6 /128 NLRI was not parsed");
     });
-    add("nlri-ipv6-addpath-oversized-prefix-len", false, [] {
+    add("nlri-ipv6-addpath-fallback", true, [] {
+        Logger logger("/dev/null", "/dev/null");
         BMPReader::peer_info peer_info{};
         peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, true);
         peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, false);
-        // Reproduces T2 BMP route-monitoring IPv6 /128 without 4-byte Add-Path ID:
-        // consuming 4 bytes as path_id shifts tuple.len to 0xe2 (226 bits -> 29 bytes).
+        // Exact T2 BMP route-monitoring IPv6 /128 without 4-byte Add-Path ID:
+        // Add-Path framing fails (byte 4 = 0xe2 > 128), non-Add-Path framing lands on exact len.
         Bytes nlri = {0x80, 0x26, 0x03, 0x10, 0xe2, 0x04, 0x00, 0x00, 0x00,
                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
         std::list<bgp::prefix_tuple> prefixes;
         bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
+            false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes,
+            &logger, "3333::3:1");
+        check(prefixes.size() == 1 && prefixes.front().len == 128 &&
+                  prefixes.front().path_id == 0 &&
+                  prefixes.front().prefix == "2603:10e2:400::1",
+              "Add-Path mismatch did not fall back cleanly to non-Add-Path IPv6 /128");
+        check(peer_info.add_path_mismatch_logged, "Add-Path fallback notice flag was not set");
+    });
+    add("nlri-ipv6-addpath-valid", true, [] {
+        BMPReader::peer_info peer_info{};
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, true);
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, false);
+        Bytes nlri = {0x00, 0x00, 0x00, 0x2a,
+                      0x80, 0x26, 0x03, 0x10, 0xe2, 0x04, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
             false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
-        check(prefixes.empty(), "Oversized IPv6 prefix length was accepted");
+        check(prefixes.size() == 1 && prefixes.front().len == 128 &&
+                  prefixes.front().path_id == 42 &&
+                  prefixes.front().prefix == "2603:10e2:400::1",
+              "Valid Add-Path IPv6 /128 NLRI did not preserve path_id");
+    });
+    add("nlri-ipv6-addpath-malformed-both", false, [] {
+        Logger logger("/dev/null", "/dev/null");
+        BMPReader::peer_info peer_info{};
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, true);
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, false);
+        // Trailing garbage byte (0xff) causes both Add-Path and non-Add-Path framings to fail exact len.
+        Bytes nlri = {0x80, 0x26, 0x03, 0x10, 0xe2, 0x04, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff};
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
+            false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes,
+            &logger, "3333::3:1");
+        check(prefixes.empty(), "Malformed IPv6 NLRI with trailing garbage was accepted");
     });
     add("nlri-ipv4-truncated", false, [] {
         BMPReader::peer_info peer_info{};
@@ -490,6 +526,31 @@ int main(int argc, char **argv) {
         bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
             true, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
         check(prefixes.empty(), "Truncated IPv4 NLRI was accepted");
+    });
+    add("nlri-ipv4-update-addpath-fallback", true, [] {
+        Logger logger("/dev/null", "/dev/null");
+        BMPReader::peer_info peer_info{};
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV4, bgp::BGP_SAFI_UNICAST, 3, true);
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV4, bgp::BGP_SAFI_UNICAST, 3, false);
+        // Minimal BGP UPDATE payload: withdrawn_len=0, attr_len=0, NLRI=10.1.2.0/24 (non-Add-Path).
+        Bytes update = {0x00, 0x00, 0x00, 0x00, 24, 10, 1, 2};
+        bgp_msg::UpdateMsg msg(&logger, "10.0.0.1", "127.0.0.1", &peer_info, false);
+        bgp_msg::UpdateMsg::parsed_update_data parsed{};
+        msg.parseUpdateMsg(update.data(), update.size(), parsed);
+        check(parsed.advertised.size() == 1 && parsed.advertised.front().len == 24 &&
+                  parsed.advertised.front().path_id == 0 &&
+                  parsed.advertised.front().prefix == "10.1.2.0",
+              "UpdateMsg IPv4 NLRI Add-Path fallback failed");
+    });
+    add("nlri-ipv4-update-malformed", false, [] {
+        Logger logger("/dev/null", "/dev/null");
+        BMPReader::peer_info peer_info{};
+        // Valid 10.1.2.0/24 followed by truncated /32 prefix -> whole buffer rejected.
+        Bytes update = {0x00, 0x00, 0x00, 0x00, 24, 10, 1, 2, 32, 10, 0};
+        bgp_msg::UpdateMsg msg(&logger, "10.0.0.1", "127.0.0.1", &peer_info, false);
+        bgp_msg::UpdateMsg::parsed_update_data parsed{};
+        msg.parseUpdateMsg(update.data(), update.size(), parsed);
+        check(parsed.advertised.empty(), "Malformed IPv4 UpdateMsg NLRI emitted partial prefixes");
     });
     add("nlri-label-ipv6-oversized-prefix-len", false, [] {
         BMPReader::peer_info peer_info{};
