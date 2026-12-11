@@ -185,33 +185,10 @@ void UpdateMsg::parseNlriData_v4(u_char *data, uint16_t len, std::list<bgp::pref
     tuple.type = bgp::PREFIX_UNICAST_V4;
     tuple.isIPv4 = true;
 
-    bool add_path_enabled = peer_info != NULL and
-        peer_info->add_path_capability.isAddPathEnabled(bgp::BGP_AFI_IPV4, bgp::BGP_SAFI_UNICAST);
-
-    if (add_path_enabled) {
-        if (not MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, true)) {
-            if (MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, false)) {
-                if (logger != NULL and not peer_info->add_path_mismatch_logged) {
-                    LOG_NOTICE("%s: rtr=%s: Peer negotiated Add-Path for IPv4 unicast but sent non-Add-Path NLRI; falling back to non-Add-Path framing",
-                               peer_addr.c_str(), router_addr.c_str());
-                    peer_info->add_path_mismatch_logged = true;
-                }
-                add_path_enabled = false;
-            } else {
-                if (logger != NULL) {
-                    LOG_NOTICE("%s: rtr=%s: Rejecting malformed IPv4 unicast NLRI (len=%u) failing both Add-Path and non-Add-Path framing",
-                               peer_addr.c_str(), router_addr.c_str(), len);
-                }
-                return;
-            }
-        }
-    } else if (not MPReachAttr::validateNlriFraming_IPv4IPv6(true, data, len, false)) {
-        if (logger != NULL) {
-            LOG_NOTICE("%s: rtr=%s: Rejecting malformed IPv4 unicast NLRI (len=%u)",
-                       peer_addr.c_str(), router_addr.c_str(), len);
-        }
+    bool add_path_enabled = false;
+    if (not MPReachAttr::resolveNlriFraming_IPv4IPv6(true, data, len, peer_info, add_path_enabled,
+                                                     logger, peer_addr))
         return;
-    }
 
     // Loop through all prefixes
     for (size_t read_size=0; read_size < len; read_size++) {

@@ -232,12 +232,16 @@ void MPReachAttr::parseAfi_IPv4IPv6(bool isIPv4, mp_reach_nlri &nlri, UpdateMsg:
 }
 
 bool MPReachAttr::validateNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
-                                               bool with_add_path) {
+                                               bool with_add_path, size_t *prefix_count) {
+    if (prefix_count != NULL)
+        *prefix_count = 0;
+
     if (data == NULL or len == 0)
         return false;
 
     const u_char max_prefix_bits = isIPv4 ? 32 : 128;
     size_t offset = 0;
+    size_t count = 0;
 
     while (offset < len) {
         if (with_add_path) {
@@ -255,9 +259,140 @@ bool MPReachAttr::validateNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, 
             return false;
 
         offset += addr_bytes;
+        ++count;
     }
 
-    return offset == len;
+    if (offset != len)
+        return false;
+
+    if (prefix_count != NULL)
+        *prefix_count = count;
+    return true;
+}
+
+bool MPReachAttr::resolveNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
+                                              BMPReader::peer_info *peer_info,
+                                              bool &use_add_path,
+                                              Logger *logger,
+                                              const std::string &peer_addr) {
+    use_add_path = false;
+    if (data == NULL or len == 0)
+        return false;
+
+    const bool negotiated_add_path = peer_info != NULL and
+        peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
+                                                        bgp::BGP_SAFI_UNICAST);
+
+    if (not negotiated_add_path) {
+        if (not validateNlriFraming_IPv4IPv6(isIPv4, data, len, false)) {
+            if (logger != NULL) {
+                LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u)",
+                           peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
+            }
+            return false;
+        }
+        use_add_path = false;
+        return true;
+    }
+
+    /*
+     * ============================================================================
+     * NOTE — FRRouting (FRR) BMP Add-Path Omission Safeguard (FRRouting/frr#24826)
+     * ============================================================================
+     * Why this exists:
+     *   FRR's BMP implementation (bgpd/bgp_bmp.c) copies the raw BGP OPEN messages
+     *   into BMP_TYPE_PEER_UP_NOTIFICATION (advertising RFC 7911 Add-Path when
+     *   configured on the BGP session), while bmp_update() and bmp_withdraw()
+     *   hardcode addpath_capable = 0 and always emit single-prefix Route Monitoring
+     *   messages WITHOUT the 4-byte Add-Path path_id (also documented in FRR
+     *   doc/user/bmp.rst and tracked upstream in FRRouting/frr#24826).
+     *
+     *   Without this handling, consuming 4 bytes as path_id shifts the prefix
+     *   length byte into the address payload — causing stack buffer overflow /
+     *   SIGABRT (e.g. /226) or, for ~3% of single-prefix IPv6 /128 routes whose
+     *   byte 4 happens to fall in 0x59..0x60, a doubly-valid framing collision
+     *   where Add-Path parsing silently misinterprets the prefix (data loss).
+     *
+     * How it prevents BOTH corruption AND data loss:
+     *   1. Whole-buffer exact-framing validation (offset == len) runs before any
+     *      prefix is emitted; buffers failing both framings are rejected cleanly.
+     *   2. Sticky per-peer/AFI latch (peer_info->add_path_omitted_{v4,v6}):
+     *      once any route for a peer/AFI fails Add-Path framing and validates
+     *      under non-Add-Path framing, subsequent doubly-valid routes for that
+     *      peer/AFI prefer non-Add-Path framing — eliminating the ~3% collision
+     *      for the rest of the session.
+     *   3. FRR sysDescr single-prefix disambiguation (peer_info->is_frr_router):
+     *      when BMP Initiation sysDescr identifies "FRRouting" and a doubly-valid
+     *      NLRI frames as a single non-Add-Path prefix (matching FRR's 1-prefix-
+     *      per-message invariant), prefer non-Add-Path even on the very first
+     *      route before the sticky latch trips.
+     *
+     * Compatibility & removal criteria:
+     *   - RFC-compliant Add-Path routers and future fixed FRR versions (once
+     *     FRRouting/frr#24826 is fixed) emit genuine Add-Path frames that pass
+     *     Add-Path validation and fail 1-prefix non-Add-Path validation (e.g., a
+     *     21-byte Add-Path IPv6 /128 cannot frame as a 1-prefix non-Add-Path
+     *     IPv6 NLRI whose max length is 17 bytes; small sequential path_ids also
+     *     start with 0x00 -> /0). Any unambiguous Add-Path frame also clears the
+     *     sticky latch automatically.
+     *   - This FRR-specific workaround can be simplified/removed once
+     *     FRRouting/frr#24826 is fixed and deployed across all supported FRR
+     *     versions.
+     * ============================================================================
+     */
+    bool &latched_omitted = isIPv4 ? peer_info->add_path_omitted_v4 : peer_info->add_path_omitted_v6;
+    size_t non_add_path_count = 0;
+    const bool add_path_ok = validateNlriFraming_IPv4IPv6(isIPv4, data, len, true);
+    const bool non_add_path_ok = validateNlriFraming_IPv4IPv6(isIPv4, data, len, false, &non_add_path_count);
+
+    if (not add_path_ok and not non_add_path_ok) {
+        if (logger != NULL) {
+            LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u) failing both Add-Path and non-Add-Path framing",
+                       peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
+        }
+        return false;
+    }
+
+    if (not add_path_ok and non_add_path_ok) {
+        latched_omitted = true;
+        if (logger != NULL and not peer_info->add_path_mismatch_logged) {
+            LOG_NOTICE("%s: Peer negotiated Add-Path for %s unicast but sent non-Add-Path NLRI%s; latching non-Add-Path framing for this peer/AFI",
+                       peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6",
+                       peer_info->is_frr_router ? " (FRRouting BMP sender, see FRRouting/frr#24826)" : "");
+            peer_info->add_path_mismatch_logged = true;
+        }
+        use_add_path = false;
+        return true;
+    }
+
+    if (add_path_ok and not non_add_path_ok) {
+        if (latched_omitted) {
+            latched_omitted = false;
+            if (logger != NULL) {
+                LOG_NOTICE("%s: Peer resumed valid Add-Path %s unicast NLRI framing; clearing non-Add-Path latch",
+                           peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6");
+            }
+        }
+        use_add_path = true;
+        return true;
+    }
+
+    // Both Add-Path and non-Add-Path framings validated to exact offset == len.
+    // Prefer non-Add-Path if this peer/AFI is already latched as omitting Add-Path IDs,
+    // or if BMP Initiation sysDescr identified FRRouting and this is a 1-prefix NLRI.
+    if (latched_omitted or (peer_info->is_frr_router and non_add_path_count == 1)) {
+        if (logger != NULL and not peer_info->add_path_mismatch_logged) {
+            LOG_NOTICE("%s: Ambiguous %s unicast NLRI from %s peer; using non-Add-Path framing to prevent data loss",
+                       peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6",
+                       peer_info->is_frr_router ? "FRRouting BMP" : "Add-Path-omitting");
+            peer_info->add_path_mismatch_logged = true;
+        }
+        use_add_path = false;
+        return true;
+    }
+
+    use_add_path = true;
+    return true;
 }
 
 /**
@@ -291,38 +426,9 @@ void MPReachAttr::parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len
     tuple.type = isIPv4 ? bgp::PREFIX_UNICAST_V4 : bgp::PREFIX_UNICAST_V6;
     tuple.isIPv4 = isIPv4;
 
-    bool add_path_enabled = peer_info != NULL and
-        peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
-                                                        bgp::BGP_SAFI_UNICAST);
-
-    // Pre-parse whole-buffer exact-framing validation before emitting any prefix.
-    // Some BMP senders (e.g. FRR) advertise Add-Path in Peer-Up OPENs while omitting
-    // 4-byte path_id in Route-Monitoring UPDATEs; fall back cleanly when non-Add-Path
-    // framing lands on exact offset == len.
-    if (add_path_enabled) {
-        if (not validateNlriFraming_IPv4IPv6(isIPv4, data, len, true)) {
-            if (validateNlriFraming_IPv4IPv6(isIPv4, data, len, false)) {
-                if (logger != NULL and not peer_info->add_path_mismatch_logged) {
-                    LOG_NOTICE("%s: Peer negotiated Add-Path for %s unicast but sent non-Add-Path NLRI; falling back to non-Add-Path framing",
-                               peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6");
-                    peer_info->add_path_mismatch_logged = true;
-                }
-                add_path_enabled = false;
-            } else {
-                if (logger != NULL) {
-                    LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u) failing both Add-Path and non-Add-Path framing",
-                               peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
-                }
-                return;
-            }
-        }
-    } else if (not validateNlriFraming_IPv4IPv6(isIPv4, data, len, false)) {
-        if (logger != NULL) {
-            LOG_NOTICE("%s: Rejecting malformed %s unicast NLRI (len=%u)",
-                       peer_addr.c_str(), isIPv4 ? "IPv4" : "IPv6", len);
-        }
+    bool add_path_enabled = false;
+    if (not resolveNlriFraming_IPv4IPv6(isIPv4, data, len, peer_info, add_path_enabled, logger, peer_addr))
         return;
-    }
 
     const u_char max_prefix_bits = isIPv4 ? 32 : 128;
 

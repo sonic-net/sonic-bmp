@@ -76,11 +76,34 @@ public:
      * \param [in]   data                       Pointer to the start of the NLRI buffer
      * \param [in]   len                        Length of the NLRI buffer in bytes
      * \param [in]   with_add_path              Whether each entry starts with a 4-byte Add-Path ID
+     * \param [out]  prefix_count               Optional pointer receiving the number of validated prefixes
      *
      * \returns true if the buffer parses cleanly and lands on exact offset == len
      */
     static bool validateNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
-                                             bool with_add_path);
+                                             bool with_add_path, size_t *prefix_count = NULL);
+
+    /**
+     * Resolves whether an IPv4/IPv6 NLRI buffer should be parsed with or without 4-byte Add-Path IDs.
+     *
+     * Applies whole-buffer exact-framing validation plus FRR-specific Add-Path omission handling
+     * and per-peer/AFI sticky latching (see FRRouting/frr#24826).
+     *
+     * \param [in]     isIPv4                   True for IPv4, false for IPv6
+     * \param [in]     data                     Pointer to the start of the NLRI buffer
+     * \param [in]     len                      Length of the NLRI buffer in bytes
+     * \param [in,out] peer_info                Persistent Peer info pointer (may be NULL)
+     * \param [out]    use_add_path             Set to true if Add-Path framing should be used, false otherwise
+     * \param [in]     logger                   Optional logger for mismatch/malformed notices
+     * \param [in]     peer_addr                Optional peer address string for logging
+     *
+     * \returns true if the buffer validated cleanly under the selected framing, false if malformed
+     */
+    static bool resolveNlriFraming_IPv4IPv6(bool isIPv4, const u_char *data, uint16_t len,
+                                            BMPReader::peer_info *peer_info,
+                                            bool &use_add_path,
+                                            Logger *logger = NULL,
+                                            const std::string &peer_addr = "");
 
     /**
      * Parses mp_reach_nlri and mp_unreach_nlri (IPv4/IPv6)
