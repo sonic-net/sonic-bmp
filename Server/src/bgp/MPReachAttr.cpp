@@ -260,6 +260,8 @@ void MPReachAttr::parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len
     bool add_path_enabled = peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
                                                                             bgp::BGP_SAFI_UNICAST);
 
+    const u_char max_prefix_bits = isIPv4 ? 32 : 128;
+
     // Loop through all prefixes
     for (size_t read_size=0; read_size < len; read_size++) {
         tuple.path_id = 0;
@@ -271,16 +273,24 @@ void MPReachAttr::parseNlriData_IPv4IPv6(bool isIPv4, u_char *data, uint16_t len
             memcpy(&tuple.path_id, data, 4);
             bgp::SWAP_BYTES(&tuple.path_id);
             data += 4; read_size += 4;
+            if (read_size >= len)
+                break;
         } else
             tuple.path_id = 0;
 
         // set the address in bits length
         tuple.len = *data++;
 
+        if (tuple.len > max_prefix_bits)
+            break;
+
         // Figure out how many bytes the bits requires
         addr_bytes = tuple.len / 8;
         if (tuple.len % 8)
            ++addr_bytes;
+
+        if (addr_bytes > sizeof(ip_raw) or static_cast<size_t>(addr_bytes) > (len - read_size - 1))
+            break;
 
         memcpy(ip_raw, data, addr_bytes);
         data += addr_bytes;
@@ -332,6 +342,8 @@ void MPReachAttr::parseNlriData_LabelIPv4IPv6(bool isIPv4, u_char *data, uint16_
     bool add_path_enabled = peer_info->add_path_capability.isAddPathEnabled(isIPv4 ? bgp::BGP_AFI_IPV4 : bgp::BGP_AFI_IPV6,
                                                                             isVPN ? bgp::BGP_SAFI_MPLS : bgp::BGP_SAFI_NLRI_LABEL);
 
+    const u_char max_prefix_bits = isIPv4 ? 32 : 128;
+
     // Loop through all prefixes
     for (size_t read_size=0; read_size < len; read_size++) {
 
@@ -341,6 +353,8 @@ void MPReachAttr::parseNlriData_LabelIPv4IPv6(bool isIPv4, u_char *data, uint16_
             bgp::SWAP_BYTES(&tuple.path_id);
             data += 4;
             read_size += 4;
+            if (read_size >= len)
+                break;
 
         } else
             tuple.path_id = 0;
@@ -355,7 +369,12 @@ void MPReachAttr::parseNlriData_LabelIPv4IPv6(bool isIPv4, u_char *data, uint16_
         if (tuple.len % 8)
            ++addr_bytes;
 
+        if (static_cast<size_t>(addr_bytes) > (len - read_size - 1))
+            break;
+
         label_bytes = decodeLabel(data, addr_bytes, tuple.labels);
+        if (label_bytes > addr_bytes or (8 * label_bytes) > tuple.len)
+            break;
 
         tuple.len -= (8 * label_bytes);      // Update prefix len to not include the label(s)
         data += label_bytes;               // move data pointer past labels
@@ -370,8 +389,15 @@ void MPReachAttr::parseNlriData_LabelIPv4IPv6(bool isIPv4, u_char *data, uint16_
             data += 8;
             addr_bytes -= 8;
             read_size += 8;
+            if (tuple.len < 64)
+                break;
             tuple.len -= 64;
         }
+
+        if (tuple.len > max_prefix_bits or addr_bytes < 0 or
+            static_cast<size_t>(addr_bytes) > sizeof(ip_raw) or
+            static_cast<size_t>(addr_bytes) > (len - read_size - 1))
+            break;
 
         // Parse the prefix if it isn't a default route
         if (addr_bytes > 0) {

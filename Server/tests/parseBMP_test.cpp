@@ -1,5 +1,7 @@
 #include "parseBMP.h"
 #include "BMPReader.h"
+#include "MPReachAttr.h"
+#include "MPLinkState.h"
 #include "bgp_common.h"
 
 #include <algorithm>
@@ -456,6 +458,67 @@ int main(int argc, char **argv) {
         check(f.reader.ReadIncomingMsg(&f.client, &f.bus), "Split Init was rejected");
         writer.get();
         check(f.bus.init == 1 && f.bus.raw == 1, "Split Init did not publish exactly once");
+    });
+    add("nlri-ipv6-valid", true, [] {
+        BMPReader::peer_info peer_info{};
+        Bytes nlri = {0x80, 0x26, 0x03, 0x10, 0xe2, 0x04, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
+            false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
+        check(prefixes.size() == 1 && prefixes.front().len == 128 &&
+                  prefixes.front().prefix == "2603:10e2:400::1",
+              "Valid IPv6 /128 NLRI was not parsed");
+    });
+    add("nlri-ipv6-addpath-oversized-prefix-len", false, [] {
+        BMPReader::peer_info peer_info{};
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, true);
+        peer_info.add_path_capability.addAddPath(bgp::BGP_AFI_IPV6, bgp::BGP_SAFI_UNICAST, 3, false);
+        // Reproduces T2 BMP route-monitoring IPv6 /128 without 4-byte Add-Path ID:
+        // consuming 4 bytes as path_id shifts tuple.len to 0xe2 (226 bits -> 29 bytes).
+        Bytes nlri = {0x80, 0x26, 0x03, 0x10, 0xe2, 0x04, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
+            false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
+        check(prefixes.empty(), "Oversized IPv6 prefix length was accepted");
+    });
+    add("nlri-ipv4-truncated", false, [] {
+        BMPReader::peer_info peer_info{};
+        Bytes nlri = {32, 10, 0};
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_IPv4IPv6(
+            true, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
+        check(prefixes.empty(), "Truncated IPv4 NLRI was accepted");
+    });
+    add("nlri-label-ipv6-oversized-prefix-len", false, [] {
+        BMPReader::peer_info peer_info{};
+        // 24-bit label (bottom-of-stack bit set) + 192-bit bogus prefix length (> 128).
+        Bytes nlri = {216, 0x00, 0x01, 0x01};
+        nlri.insert(nlri.end(), 24, 0xaa);
+        std::list<bgp::prefix_tuple> prefixes;
+        bgp_msg::MPReachAttr::parseNlriData_LabelIPv4IPv6(
+            false, nlri.data(), static_cast<uint16_t>(nlri.size()), &peer_info, prefixes);
+        check(prefixes.empty(), "Oversized labeled IPv6 prefix length was accepted");
+    });
+    add("linkstate-nexthop-gt-16", false, [] {
+        Logger logger("/dev/null", "/dev/null");
+        bgp_msg::UpdateMsg::parsed_update_data parsed_data{};
+        bgp_msg::MPLinkState ls(&logger, "10.0.0.1", &parsed_data, false);
+        Bytes nh(32, 0);
+        nh[0] = 0x20;
+        nh[1] = 0x01;
+        nh[15] = 0x01;
+        bgp_msg::MPReachAttr::mp_reach_nlri nlri{};
+        nlri.afi = bgp::BGP_AFI_BGPLS;
+        nlri.safi = bgp::BGP_SAFI_BGPLS;
+        nlri.nh_len = static_cast<u_char>(nh.size());
+        nlri.next_hop = nh.data();
+        nlri.nlri_data = nullptr;
+        nlri.nlri_len = 0;
+        ls.parseReachLinkState(nlri);
+        check(parsed_data.attrs[bgp_msg::ATTR_TYPE_NEXT_HOP] == "2001::1",
+              "BGP-LS >16-byte next-hop was not clamped safely");
     });
     const bool positive_only = argc == 2 && std::string(argv[1]) == "--positive";
     const std::string selected = argc == 3 && std::string(argv[1]) == "--case" ? argv[2] : "";

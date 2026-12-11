@@ -48,11 +48,14 @@ namespace bgp_msg {
         u_char ip_raw[16];
         char ip_char[40];
 
+        bzero(ip_raw, sizeof(ip_raw));
+        bzero(ip_char, sizeof(ip_char));
+
         if (nlri.nh_len == 4) {
             memcpy(ip_raw, nlri.next_hop, nlri.nh_len);
             inet_ntop(AF_INET, ip_raw, ip_char, sizeof(ip_char));
         } else if (nlri.nh_len > 4) {
-            memcpy(ip_raw, nlri.next_hop, nlri.nh_len);
+            memcpy(ip_raw, nlri.next_hop, nlri.nh_len > sizeof(ip_raw) ? sizeof(ip_raw) : nlri.nh_len);
             inet_ntop(AF_INET6, ip_raw, ip_char, sizeof(ip_char));
         }
 
