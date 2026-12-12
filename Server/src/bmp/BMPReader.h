@@ -41,6 +41,10 @@ public:
         AddPathDataContainer add_path_capability;               ///< Stores data about Add Path capability
         string peer_group;                                      ///< Peer group name of defined
 	bool endOfRIB;						///< Indicates if End-Of-RIB marker is received
+        bool is_frr_router = false;                             ///< True when BMP Initiation sysDescr identifies FRRouting
+        bool add_path_omitted_v4 = false;                       ///< Sticky latch when IPv4 unicast peer omits Add-Path IDs
+        bool add_path_omitted_v6 = false;                       ///< Sticky latch when IPv6 unicast peer omits Add-Path IDs
+        bool add_path_mismatch_logged = false;                  ///< Rate-limits Add-Path fallback notice per peer
     };
 
 
@@ -122,6 +126,7 @@ public:
 private:
     Config      *cfg;                       ///< Config pointer
     bool        debug;                      ///< debug flag to indicate debugging
+    bool        is_frr_router;              ///< True when BMP Initiation sysDescr identifies FRRouting
     u_char      router_hash_id[16];         ///< Router hash ID
 
     bool 	hasPrevRIBdumpTime;	    ///< True if first RIB dump has been received

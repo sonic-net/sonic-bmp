@@ -156,7 +156,7 @@ void MPUnReachAttr::parseAfi_IPv4IPv6(bool isIPv4, mp_unreach_nlri &nlri, Update
 
             // Data is an IP address - parse the address and save it
             MPReachAttr::parseNlriData_IPv4IPv6(isIPv4, nlri.nlri_data, nlri.nlri_len, peer_info,
-                                                parsed_data.withdrawn);
+                                                parsed_data.withdrawn, logger, peer_addr);
             break;
 
         case bgp::BGP_SAFI_NLRI_LABEL: // Labeled unicast
