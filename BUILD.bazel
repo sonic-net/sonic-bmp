@@ -86,7 +86,8 @@ cc_test(
 
 # The client thread and the Redis message bus, built against the stand-in for
 # sonic-swss-common in Server/tests/fakes, which has to come first on the include path.
-# close() is wrapped so that the tests see every close of a descriptor.
+# close() is wrapped so that the tests see every close of a descriptor, and
+# socketpair() so that a test can make the socket pair of a session small.
 cc_test(
     name = "bmp_client_thread_test",
     srcs = [
@@ -110,7 +111,7 @@ cc_test(
     ]),
     copts = ["-std=c++14", "-pthread"],
     includes = ["Server/tests/fakes", "Server/src", "Server/src/bgp", "Server/src/bgp/linkstate", "Server/src/bmp", "Server/src/redis"],
-    linkopts = ["-pthread", "-Wl,--wrap=close"],
+    linkopts = ["-pthread", "-Wl,--wrap=close", "-Wl,--wrap=socketpair"],
     local_defines = ["REDIS_ENABLED"],
     deps = [
         "@bmp_build_debian//libboost-dev:libboost",

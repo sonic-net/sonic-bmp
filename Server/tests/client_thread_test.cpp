@@ -16,7 +16,8 @@
  *   - no descriptor is left open;
  *   - no connection of the message bus loses its descriptor.
  *
- * close() is replaced with the linker option --wrap=close.
+ * close() is replaced with the linker option --wrap=close. socketpair() is replaced in the
+ * same way, so that a test can give the socket pair of a session a small send buffer.
  */
 
 #include "client_thread.h"
@@ -29,11 +30,13 @@
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
+#include <linux/sockios.h>
 #include <mutex>
 #include <poll.h>
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <thread>
@@ -41,12 +44,16 @@
 #include <vector>
 
 extern "C" int __real_close(int fd);
+extern "C" int __real_socketpair(int domain, int type, int protocol, int fds[2]);
 
 namespace {
 
 using Bytes = std::vector<u_char>;
 
 const int SESSION_END_TIMEOUT_MS = 20000;
+
+/// The socket pairs that the code under test makes get the smallest send buffer
+std::atomic<bool> small_session_buffers{false};
 
 /**
  * Bookkeeping of the close() calls
@@ -116,6 +123,19 @@ extern "C" int __wrap_close(int fd) {
         ++watcher.stdio_closes;
 
     errno = error;
+    return rc;
+}
+
+/// The code under test makes its socket pairs through this; the tests themselves call __real_socketpair()
+extern "C" int __wrap_socketpair(int domain, int type, int protocol, int fds[2]) {
+    const int rc = __real_socketpair(domain, type, protocol, fds);
+
+    if (rc == 0 and small_session_buffers) {
+        const int size = 1;                 // the kernel raises it to its minimum
+        setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+        setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    }
+
     return rc;
 }
 
@@ -244,7 +264,7 @@ public:
 
     Session() : joined(false) {
         int fds[2];
-        check(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+        check(__real_socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
         client_sock = fds[0];
         router = fds[1];
         watcher.watch(client_sock);
@@ -354,6 +374,7 @@ public:
     Invariants() : descriptors(openDescriptors()) {
         swss::FakeRedis::get().reset();
         watcher.reset();
+        small_session_buffers = false;
     }
 
     void verify() {
@@ -522,6 +543,53 @@ int main(int argc, char **argv) {
         redis.hold_writes = false;
         session.finish("session-end-is-reported-before-the-reader-is-joined");
         check(redis.count("BMP_STATE_DB|BGP_RIB_IN_TABLE|198.51.1.0/24") == 1, "The held route was not published");
+    });
+
+    /*
+     * The client thread must not wait in a write to its BMP reader. With a small send buffer
+     * the write can be for more than the buffer has room for, and once the reader has ended
+     * the session, nobody makes room again: the client thread would never see that the
+     * session is over, and the connection would stay open.
+     */
+    add("reader-ends-while-the-client-thread-forwards-data", [] {
+        struct Restore {
+            ~Restore() {
+                swss::FakeRedis::get().hold_writes = false;
+                small_session_buffers = false;
+            }
+        };
+
+        small_session_buffers = true;
+        Session session;
+        Restore restore;                // before the session is torn down
+        Bytes stream = initiation();
+        append(stream, peerUp(10));
+        session.send(stream);
+        check(waitForKeys("BMP_STATE_DB|BGP_NEIGHBOR_TABLE|192.0.2.10", 1), "The peer was not published");
+
+        // The BMP reader gets stuck in the write of a route and stops reading
+        swss::FakeRedis &redis = swss::FakeRedis::get();
+        redis.hold_writes = true;
+        session.send(routeMonitoring(10, 51, 1));
+        for (int waited = 0; redis.held_writes == 0; waited += 5) {
+            check(waited < SESSION_END_TIMEOUT_MS, "The BMP reader did not write the route");
+            usleep(5000);
+        }
+
+        // Far more than the socket pair to the reader takes, and not BMP
+        session.send(Bytes(64 * 1024, 'x'));
+        for (int waited = 0, queued = 1; queued != 0; waited += 5) {
+            check(ioctl(session.router, SIOCOUTQ, &queued) == 0, "Cannot read the length of the send queue");
+            check(waited < SESSION_END_TIMEOUT_MS, "The client thread did not take the data");
+            usleep(5000);
+        }
+        usleep(100000);                 // time for the client thread to fill the socket pair
+
+        // The reader goes on, meets the bytes that are not BMP and ends the session
+        redis.hold_writes = false;
+        check(session.routerSeesEnd(SESSION_END_TIMEOUT_MS),
+              "The connection was not closed although the BMP reader had ended the session");
+        session.finish("reader-ends-while-the-client-thread-forwards-data");
     });
 
     /*

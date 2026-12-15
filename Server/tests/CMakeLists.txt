@@ -24,7 +24,8 @@ set_tests_properties(bmp_parser_tlv PROPERTIES TIMEOUT 120)
 
 # The client thread and the Redis message bus, built against the stand-in for
 # sonic-swss-common in fakes/, which has to come first on the include path.
-# close() is wrapped so that the tests see every close of a descriptor.
+# close() is wrapped so that the tests see every close of a descriptor, and
+# socketpair() so that a test can make the socket pair of a session small.
 # Linux only: the tests use --wrap of GNU ld, /proc/self/fd and pthread_timedjoin_np().
 if(LINUX)
     add_executable(bmp_client_thread_tests client_thread_test.cpp
@@ -35,7 +36,7 @@ if(LINUX)
     target_include_directories(bmp_client_thread_tests BEFORE PRIVATE fakes ../src/redis)
     target_compile_definitions(bmp_client_thread_tests PRIVATE REDIS_ENABLED)
     target_link_libraries(bmp_client_thread_tests ${TEST_YAML_LIBRARY} ${CMAKE_THREAD_LIBS_INIT})
-    set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--wrap=close")
+    set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--wrap=close -Wl,--wrap=socketpair")
     if(BMP_PARSER_SANITIZERS)
         set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY COMPILE_FLAGS
             " -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer")

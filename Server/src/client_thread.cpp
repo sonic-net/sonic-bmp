@@ -249,15 +249,23 @@ void *ClientThread(void *arg) {
                         break;
                     }
 
+                    /*
+                     * Never wait in the write: with a small send buffer it can take more than
+                     *  the buffer has room for, and if the BMP reader has ended meanwhile, nobody
+                     *  makes room again. A short or refused write is tried again in the next
+                     *  round, after the loop has looked at bmp_run.
+                     */
                     if (not wrap_state) // Write buffer is a head of read in terms of buffer pointer
-                        bytes_read = write(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
-                                           (write_buf_pos - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
-                                           CLIENT_WRITE_BUFFER_BLOCK_SIZE : (write_buf_pos - read_buf_pos));
+                        bytes_read = send(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
+                                          (write_buf_pos - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
+                                          CLIENT_WRITE_BUFFER_BLOCK_SIZE : (write_buf_pos - read_buf_pos),
+                                          MSG_DONTWAIT);
 
                     else // Read buffer is ahead of write in terms of buffer pointer
-                        bytes_read = write(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
-                                           (thr->cfg->bmp_buffer_size - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
-                                           CLIENT_WRITE_BUFFER_BLOCK_SIZE : (thr->cfg->bmp_buffer_size - read_buf_pos));
+                        bytes_read = send(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
+                                          (thr->cfg->bmp_buffer_size - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
+                                          CLIENT_WRITE_BUFFER_BLOCK_SIZE : (thr->cfg->bmp_buffer_size - read_buf_pos),
+                                          MSG_DONTWAIT);
 
                     if (bytes_read > 0) {
                         sock_buf_read_ptr += bytes_read;
