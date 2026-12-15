@@ -276,7 +276,9 @@ public:
             usleep(5000);
         }
 
-        pthread_join(thr.thr, NULL);
+        if (not timedJoin())
+            fatal("A session of a failed test could not be joined");
+
         watcher.release(client_sock);
     }
 
@@ -309,7 +311,7 @@ public:
         return poll(&pfd, 1, timeout_ms) > 0 and recv(router, &byte, 1, 0) <= 0;
     }
 
-    /// Wait for the client thread to end by itself, then check what it left behind
+    /// Wait for the client thread to say that it is done, then check what it left behind
     void finish(const std::string &name) {
         for (int waited = 0; thr.running; waited += 5) {
             if (waited >= SESSION_END_TIMEOUT_MS)
@@ -320,12 +322,9 @@ public:
         join(name);
     }
 
+    /// The client thread stops its BMP reader and closes its descriptors before it exits
     void join(const std::string &name) {
-        timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += SESSION_END_TIMEOUT_MS / 1000;
-
-        if (pthread_timedjoin_np(thr.thr, NULL, &deadline) != 0)
+        if (not timedJoin())
             fatal(name + ": the client thread could not be joined");
 
         joined = true;
@@ -337,6 +336,13 @@ public:
     }
 
 private:
+    bool timedJoin() {
+        timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += SESSION_END_TIMEOUT_MS / 1000;
+        return pthread_timedjoin_np(thr.thr, NULL, &deadline) == 0;
+    }
+
     bool joined;
 };
 
@@ -477,6 +483,45 @@ int main(int argc, char **argv) {
 
         check(pthread_cancel(session.thr.thr) == 0, "pthread_cancel failed");
         session.join("client-thread-is-canceled");
+    });
+
+    /*
+     * openbmpd's signal handler cancels and joins every client thread that still counts as
+     * running. A thread that has begun to end its session must not be one of them: it waits
+     * for its BMP reader, and the reader can be waiting for the message bus.
+     */
+    add("session-end-is-reported-before-the-reader-is-joined", [] {
+        struct Release {
+            ~Release() { swss::FakeRedis::get().hold_writes = false; }
+        };
+
+        Session session;
+        Release release;                // opens the message bus again before the session is torn down
+        Bytes stream = initiation();
+        append(stream, peerUp(10));
+        session.send(stream);
+        check(waitForKeys("BMP_STATE_DB|BGP_NEIGHBOR_TABLE|192.0.2.10", 1), "The peer was not published");
+
+        // The BMP reader gets stuck in the write of a route
+        swss::FakeRedis &redis = swss::FakeRedis::get();
+        redis.hold_writes = true;
+        session.send(routeMonitoring(10, 51, 1));
+        for (int waited = 0; redis.held_writes == 0; waited += 5) {
+            check(waited < SESSION_END_TIMEOUT_MS, "The BMP reader did not write the route");
+            usleep(5000);
+        }
+
+        session.closeRouter();
+        for (int waited = 0; session.running(); waited += 5) {
+            check(waited < SESSION_END_TIMEOUT_MS,
+                  "The client thread waits for its BMP reader before it reports the end of the session");
+            usleep(5000);
+        }
+        check(redis.held_writes == 1, "The BMP reader was not held back any more");
+
+        redis.hold_writes = false;
+        session.finish("session-end-is-reported-before-the-reader-is-joined");
+        check(redis.count("BMP_STATE_DB|BGP_RIB_IN_TABLE|198.51.1.0/24") == 1, "The held route was not published");
     });
 
     /*

@@ -51,6 +51,8 @@ public:
     std::string fail_table;                     ///< Writes to this table fail as if the connection had broken
 
     std::atomic<bool> fail_connect{false};      ///< New connections cannot be made
+    std::atomic<bool> hold_writes{false};       ///< Writes wait until this is cleared, like on a server that does not answer
+    std::atomic<int>  held_writes{0};           ///< Number of writes that are waiting
     std::atomic<int>  connections{0};           ///< Number of connections made
     std::atomic<int>  writes{0};                ///< Number of successful writes
     std::atomic<int>  stolen_descriptors{0};    ///< A connection found its descriptor closed by someone else
@@ -64,6 +66,8 @@ public:
                                        {"bgp_rib_out_table", "true"}};
         fail_table.clear();
         fail_connect = false;
+        hold_writes = false;
+        held_writes = 0;
         connections = 0;
         writes = 0;
         stolen_descriptors = 0;

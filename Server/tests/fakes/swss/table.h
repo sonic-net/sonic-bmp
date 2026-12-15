@@ -22,6 +22,14 @@ public:
     void set(const std::string &key, const std::vector<FieldValueTuple> &values) {
         m_db->command("RedisPipeline::pop");
         FakeRedis &server = FakeRedis::get();
+
+        if (server.hold_writes) {
+            ++server.held_writes;
+            while (server.hold_writes)
+                usleep(1000);
+            --server.held_writes;
+        }
+
         std::lock_guard<std::mutex> guard(server.mutex);
 
         if (server.fail_table == m_tableName)

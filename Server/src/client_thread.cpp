@@ -290,12 +290,16 @@ void *ClientThread(void *arg) {
         LOG_INFO("%s: Thread for sock [%d] ended abnormally: ", cInfo.client->c_ip, cInfo.client->c_sock);
     }
 
-    // The session is over. Stop the BMP reader thread and close the descriptors.
+    /*
+     * The session is over. The thread counts as not running from here on, before the cleanup
+     *  starts: the signal handler of openbmpd then leaves this thread alone instead of waiting
+     *  for the steps below, which take as long as the BMP reader and the message bus need.
+     */
+    thr->running = false;
+
+    // Stop the BMP reader thread and close the descriptors
     cInfo.closing = true;
     pthread_cleanup_pop(1);
-
-    // Indicate that we are no longer running
-    thr->running = false;
 
     // Exit the thread
     pthread_exit(NULL);
