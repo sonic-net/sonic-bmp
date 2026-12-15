@@ -42,8 +42,8 @@ public:
 	bool	    initRec;		    ///< This bool is true if the init message is received
         sockaddr_storage c_addr;            ///< client address info
         sockaddr_storage s_addr;            ///< Server/collector address info
-        int         c_sock;                 ///< Active client socket connection
-        int         pipe_sock;              ///< Piped socket for client stream (buffered) - zero if not buffered
+        int         c_sock;                 ///< Active client socket connection, owned and closed by the client thread
+        int         pipe_sock;              ///< Piped socket for client stream (buffered) - zero or less if not buffered
         char        c_port[6];              ///< Client source port
         char        c_ip[46];               ///< Client IP source address
         char        s_port[6];              ///< Server/collector port

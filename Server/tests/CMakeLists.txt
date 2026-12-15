@@ -21,3 +21,27 @@ if(BMP_PARSER_SANITIZERS)
 endif()
 add_test(NAME bmp_parser_tlv COMMAND bmp_parser_tests)
 set_tests_properties(bmp_parser_tlv PROPERTIES TIMEOUT 120)
+
+# The client thread and the Redis message bus, built against the stand-in for
+# sonic-swss-common in fakes/, which has to come first on the include path.
+# close() is wrapped so that the tests see every close of a descriptor.
+add_executable(bmp_client_thread_tests client_thread_test.cpp
+    ../src/client_thread.cpp ../src/RedisManager.cpp ../src/redis/MsgBusImpl_redis.cpp
+    ${BMP_CORE_SRC_FILES})
+set_property(TARGET bmp_client_thread_tests PROPERTY CXX_STANDARD 14)
+set_property(TARGET bmp_client_thread_tests PROPERTY CXX_STANDARD_REQUIRED ON)
+target_include_directories(bmp_client_thread_tests BEFORE PRIVATE fakes ../src/redis)
+target_compile_definitions(bmp_client_thread_tests PRIVATE REDIS_ENABLED)
+target_link_libraries(bmp_client_thread_tests ${TEST_YAML_LIBRARY} ${CMAKE_THREAD_LIBS_INIT})
+set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--wrap=close")
+if(BMP_PARSER_SANITIZERS)
+    set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY COMPILE_FLAGS
+        " -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer")
+    set_property(TARGET bmp_client_thread_tests APPEND_STRING PROPERTY LINK_FLAGS
+        " -fsanitize=address,undefined")
+    # A canceled thread passes through "catch (abi::__forced_unwind&)". The C++ runtime
+    # has no object for that reference, by design, so keep the null check out of this file.
+    set_source_files_properties(../src/client_thread.cpp PROPERTIES COMPILE_FLAGS "-fno-sanitize=null")
+endif()
+add_test(NAME bmp_client_thread COMMAND bmp_client_thread_tests)
+set_tests_properties(bmp_client_thread PROPERTIES TIMEOUT 300)

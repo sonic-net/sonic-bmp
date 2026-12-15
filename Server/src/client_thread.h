@@ -20,6 +20,7 @@
 #include "BMPListener.h"
 #include "Logger.h"
 #include "Config.h"
+#include <atomic>
 #include <thread>
 
 #define CLIENT_WRITE_BUFFER_BLOCK_SIZE    8192        // Number of bytes to write to BMP reader from buffer
@@ -29,23 +30,31 @@ struct ThreadMgmt {
     BMPListener::ClientInfo client;
     Config *cfg;
     Logger *log;
-    bool running;                       // true if running, zero if not running
+    std::atomic<bool> running;          // true if running, zero if not running
     bool baselineTimeout;		        // true if past the baseline time of the router
 };
 
+/*
+ * The client thread owns the client socket (client->c_sock) and both ends of the socket pair
+ * (client->pipe_sock and bmp_write_end_sock) for the whole session. The BMP reader thread only
+ * reads from client->pipe_sock. The client thread closes the three descriptors, each of them
+ * once, and only after the BMP reader thread has ended.
+ */
 struct ClientThreadInfo {
 #ifndef REDIS_ENABLED
-    msgBus_kafka *mbus;
+    msgBus_kafka *mbus = NULL;
 #else
     std::shared_ptr<MsgBusImpl_redis> redis;
 #endif
-    BMPListener::ClientInfo *client;
-    Logger *log;
+    BMPListener::ClientInfo *client = NULL;
+    Logger *log = NULL;
 
-    std::thread *bmp_reader_thread;
-    int bmp_write_end_sock;
+    std::thread *bmp_reader_thread = NULL;
+    int bmp_write_end_sock = -1;       // Write end of the socket pair to the BMP reader, -1 if not open
 
-    bool closing;                      // Indicates if client is closing normally (set when socket is disconnected)
+    std::atomic<bool> bmp_run{true};   // Cleared by either thread of the session to end the session
+
+    bool closing = false;              // Indicates if client is closing normally (set when socket is disconnected)
 
 };
 
