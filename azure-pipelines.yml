@@ -2,6 +2,7 @@ trigger:
   branches:
     include:
     - master
+    - gh-readonly-queue/master/*
     - 202???
     - 201???
 
@@ -57,7 +58,19 @@ schedules:
     - master
 
 jobs:
+- job: merge_queue
+  displayName: 'Merge queue status'
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/'))
+  pool: server
+  timeoutInMinutes: 5
+  steps:
+    - task: Delay@1
+      inputs:
+        delayForMinutes: '0'
+      displayName: 'Acknowledge queue commit; Bazel validates it in GitHub Actions'
+
 - job: parser_tests
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
   timeoutInMinutes: 15
   pool:
     vmImage: 'ubuntu-22.04'
@@ -78,6 +91,7 @@ jobs:
       displayName: 'Kafka-free BMP parser and reader sanitizer regressions'
 
 - job: build
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
   timeoutInMinutes: 240
   pool:
     vmImage: 'ubuntu-22.04'
