@@ -34,6 +34,18 @@ make
 ctest --output-on-failure
 ```
 
+The same build has a second test program on Linux, `bmp_client_thread_tests`,
+for the way a BMP session ends. It runs the real client thread and the real
+Redis message bus against a stand-in for sonic-swss-common in
+`Server/tests/fakes`, with the router at the other end of a Unix socket pair.
+The client thread owns the client socket and the socket pair to its BMP reader
+thread: it stops and joins the reader first and then closes each descriptor
+once. The tests end sessions in every way (the peer closes, the peer sends
+bytes that are not BMP, a Termination message, an error of the message bus, a
+canceled thread) and check that no descriptor is closed twice, closed while it
+is not open, or left open. For that they replace `close()` with the linker
+option `--wrap=close`, which GNU ld and lld support.
+
 Initiation, Termination, and Peer-Up information TLVs must have a complete
 four-byte header and the full declared value within the received payload.
 Malformed framing, invalid termination-reason widths, and invalid Peer-Up

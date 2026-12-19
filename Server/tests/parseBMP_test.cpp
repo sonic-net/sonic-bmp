@@ -5,8 +5,10 @@
 #include "bgp_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -138,11 +140,14 @@ const std::vector<StringField> fields = {
 
 class RecordingBus : public MsgBusInterface {
 public:
-    int init = 0, up = 0, remote_term = 0, local_error = 0, raw = 0;
+    int init = 0, up = 0, remote_term = 0, local_error = 0, raw = 0, prefixes = 0;
+    bool fail_router = false, fail_prefix = false;      // Throw like a message bus that lost its backend
     obj_router router{};
     obj_bgp_peer peer{};
     void update_Collector(obj_collector &, collector_action_code) override {}
     void update_Router(obj_router &value, router_action_code code) override {
+        if (fail_router)
+            throw std::runtime_error("message bus is down");
         if (code == ROUTER_ACTION_INIT) { ++init; router = value; }
         if (code == ROUTER_ACTION_TERM) {
             if (value.term_reason_code == parseBMP::TERM_REASON_OPENBMP_CONN_ERR)
@@ -157,7 +162,11 @@ public:
     }
     void update_baseAttribute(obj_bgp_peer &, obj_path_attr &, base_attr_action_code) override {}
     void update_unicastPrefix(obj_bgp_peer &, std::vector<obj_rib> &, obj_path_attr *,
-                              unicast_prefix_action_code) override {}
+                              unicast_prefix_action_code) override {
+        if (fail_prefix)
+            throw std::runtime_error("message bus is down");
+        ++prefixes;
+    }
     void update_L3Vpn(obj_bgp_peer &, std::vector<obj_vpn> &, obj_path_attr *,
                       vpn_action_code) override {}
     void update_eVPN(obj_bgp_peer &, std::vector<obj_evpn> &, obj_path_attr *,
@@ -195,10 +204,9 @@ struct ReaderFixture {
         client.c_sock = sockets.reader;
         std::strcpy(client.c_ip, "192.0.2.1");
     }
-    ~ReaderFixture() {
-        // BMPReader closes the descriptor on termination/error.
-        if (client.c_sock == 0 || bus.remote_term)
-            sockets.reader = -1;
+    // BMPReader only reads from the descriptor. Its owner, here the fixture, closes it.
+    bool socketLeftOpen() const {
+        return client.c_sock == sockets.reader && fcntl(sockets.reader, F_GETFD) != -1;
     }
 };
 
@@ -368,7 +376,7 @@ int main(int argc, char **argv) {
         shutdown(f.sockets.writer, SHUT_WR);
         rejects([&] { f.reader.ReadIncomingMsg(&f.client, &f.bus); });
         check(f.bus.init == 0 && f.bus.local_error == 1 && f.bus.raw == 0 &&
-              f.client.c_sock == 0 && !f.client.initRec,
+              f.socketLeftOpen() && !f.client.initRec,
               "Truncated BGP ID did not follow the disconnect/error path");
     });
     for (int length = 0; length <= 3; ++length) {
@@ -418,7 +426,7 @@ int main(int argc, char **argv) {
             rejects([&] { f.reader.ReadIncomingMsg(&f.client, &f.bus); });
             check(f.bus.init == 0 && f.bus.up == 0 && f.bus.remote_term == 0,
                   "Malformed message published a successful event");
-            check(f.bus.local_error == 1 && f.bus.raw == 0 && f.client.c_sock == 0,
+            check(f.bus.local_error == 1 && f.bus.raw == 0 && f.socketLeftOpen(),
                   "Malformed session did not follow disconnect/error path");
             check(!f.client.initRec, "Malformed Init marked as received");
         });
@@ -447,6 +455,84 @@ int main(int argc, char **argv) {
         check(f.client.initRec && f.bus.init == 1, "Init metadata was not committed");
         check(!f.reader.ReadIncomingMsg(&f.client, &f.bus), "Termination did not close session");
         check(f.bus.remote_term == 1 && f.bus.raw == 2, "Valid events not published");
+        check(f.socketLeftOpen(), "Reader closed a descriptor it does not own on Termination");
+    });
+    // The reader loop is the body of a thread: it reports the end of the stream through its
+    // flag, and no exception may leave it, whatever ends the stream.
+    add("reader-loop-ends-on-termination", true, [] {
+        ReaderFixture f;
+        std::atomic<bool> run{true};
+        Bytes packet = message(4, tlv(2, {'n'}));
+        append(packet, message(5, tlv(1, {0, 0})));
+        f.sockets.send(packet);
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(!run && f.bus.init == 1 && f.bus.remote_term == 1, "Reader loop did not report the Termination");
+        check(f.socketLeftOpen(), "Reader loop closed a descriptor it does not own");
+    });
+    add("reader-loop-ends-on-malformed-message", false, [] {
+        ReaderFixture f;
+        std::atomic<bool> run{true};
+        f.sockets.send({'G', 'E', 'T', ' ', '/'});
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(!run && f.bus.local_error == 1, "Reader loop did not report the malformed stream");
+        check(f.socketLeftOpen(), "Reader loop closed a descriptor it does not own");
+    });
+    add("reader-loop-ends-on-end-of-stream", false, [] {
+        ReaderFixture f;
+        std::atomic<bool> run{true};
+        shutdown(f.sockets.writer, SHUT_WR);
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(!run && f.bus.local_error == 1, "Reader loop did not report the end of the stream");
+        check(f.socketLeftOpen(), "Reader loop closed a descriptor it does not own");
+    });
+    add("reader-loop-stops-when-asked", true, [] {
+        ReaderFixture f;
+        std::atomic<bool> run{false};
+        f.sockets.send(message(4, tlv(2, {'n'})));
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(f.bus.init == 0, "Reader loop read a message although it was asked to stop");
+    });
+    add("reader-loop-survives-bus-exception", false, [] {
+        ReaderFixture f;
+        std::atomic<bool> run{true};
+        f.bus.fail_router = true;
+        f.sockets.send(message(4, tlv(2, {'n'})));
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(!run && f.bus.local_error == 0, "Reader loop did not report the message bus error");
+        check(f.socketLeftOpen(), "Reader loop closed a descriptor it does not own");
+    });
+    add("reader-loop-survives-bus-exception-in-update", false, [] {
+        // The exception crosses the BGP parser, which must be freed (checked by the leak sanitizer).
+        ReaderFixture f;
+        std::atomic<bool> run{true};
+        f.bus.fail_prefix = true;
+        Bytes payload(BMP_PEER_HDR_LEN, 0);
+        payload[25] = 9;                                    // IPv4 peer 0.0.0.9
+        Bytes update(16, 0xff);
+        append(update, {0, 41, 2,                           // length, type UPDATE
+                        0, 0, 0, 14,                        // no withdrawn routes, 14 bytes of attributes
+                        0x40, 1, 1, 0,                      // ORIGIN IGP
+                        0x40, 2, 0,                         // empty AS_PATH
+                        0x40, 3, 4, 192, 0, 2, 1,           // NEXT_HOP
+                        24, 198, 51, 100});                 // NLRI 198.51.100.0/24
+        append(payload, update);
+        f.sockets.send(message(0, payload));
+        f.reader.readerThreadLoop(run, &f.client, &f.bus);
+        check(!run && f.bus.prefixes == 0 && f.bus.local_error == 0,
+              "Reader loop did not report the message bus error");
+        check(f.socketLeftOpen(), "Reader loop closed a descriptor it does not own");
+    });
+    add("reader-publishes-update", true, [] {
+        ReaderFixture f;
+        Bytes payload(BMP_PEER_HDR_LEN, 0);
+        payload[25] = 9;
+        Bytes update(16, 0xff);
+        append(update, {0, 41, 2, 0, 0, 0, 14, 0x40, 1, 1, 0, 0x40, 2, 0, 0x40, 3, 4, 192, 0, 2, 1,
+                        24, 198, 51, 100});
+        append(payload, update);
+        f.sockets.send(message(0, payload));
+        check(f.reader.ReadIncomingMsg(&f.client, &f.bus), "Valid route monitoring message closed the session");
+        check(f.bus.prefixes == 1 && f.bus.raw == 1, "Valid route was not published");
     });
     add("reader-split-message", true, [] {
         ReaderFixture f;

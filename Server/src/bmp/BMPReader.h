@@ -17,6 +17,7 @@
 #include "Logger.h"
 #include "Config.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 
@@ -82,20 +83,21 @@ public:
     /**
      * Read messages from BMP stream in a loop
      *
-     * \param [in]  run         Reference to bool to indicate if loop should continue or not
+     * Runs as the BMP reader thread of a client. No exception leaves this method. When the
+     * loop ends, for whatever reason, run is set to false, which tells the owner of the
+     * client socket to close the connection.
+     *
+     * \param [in,out] run      Reference to flag to indicate if loop should continue or not
      * \param [in]  client      Client information pointer
      * \param [in]  mbus_ptr     The database pointer referencer - DB should be already initialized
-     *
-     * \return true if more to read, false if the connection is done/closed
-     *
-     * \throw (char const *str) message indicate error
      */
-    void readerThreadLoop(bool &run, BMPListener::ClientInfo *client, MsgBusInterface *mbus_ptr);
+    void readerThreadLoop(std::atomic<bool> &run, BMPListener::ClientInfo *client, MsgBusInterface *mbus_ptr);
 
     /**
-     * disconnect/close bmp stream
+     * disconnect bmp stream
      *
-     * Closes the BMP stream and disconnects router as needed
+     * Reports the router as disconnected. The client socket stays open: it belongs to the
+     * caller's side (the client thread), which closes it once the BMP reader has ended.
      *
      * \param [in]  client      Client information pointer
      * \param [in]  mbus_ptr     The database pointer referencer - DB should be already initialized

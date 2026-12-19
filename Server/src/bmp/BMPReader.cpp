@@ -18,6 +18,10 @@
 #include <cstdlib>
 #include <string>
 #include <cerrno>
+#include <exception>
+#include <memory>
+
+#include <cxxabi.h>
 
 #include "BMPListener.h"
 #include "BMPReader.h"
@@ -48,7 +52,10 @@ BMPReader::BMPReader(Logger *logPtr, Config *config) {
         enableDebug();
     
     hasPrevRIBdumpTime = false;
+    isBelowThresholdDumpRate = false;
+    prevRIBdumpTime = 0;
     maxRIBdumpRate = 0;
+    belowThresholdInitTime = 0;
 }
 
 /**
@@ -62,32 +69,52 @@ BMPReader::~BMPReader() {
 /**
  * Read messages from BMP stream in a loop
  *
- * \param [in]  run         Reference to bool to indicate if loop should continue or not
+ * Runs as the BMP reader thread of a client. No exception leaves this method. When the
+ * loop ends, for whatever reason, run is set to false, which tells the owner of the
+ * client socket to close the connection.
+ *
+ * \param [in,out] run      Reference to flag to indicate if loop should continue or not
  * \param [in]  client      Client information pointer
  * \param [in]  mbus_ptr     The database pointer referencer - DB should be already initialized
- *
- * \return true if more to read, false if the connection is done/closed
- *
- * \throw (char const *str) message indicate error
  */
-void BMPReader::readerThreadLoop(bool &run, BMPListener::ClientInfo *client, MsgBusInterface *mbus_ptr) {
-    while (run) {
-
-        try {
+void BMPReader::readerThreadLoop(std::atomic<bool> &run, BMPListener::ClientInfo *client, MsgBusInterface *mbus_ptr) {
+    try {
+        while (run) {
             if (not ReadIncomingMsg(client, mbus_ptr))
                 break;
-
-        } catch (char const *str) {
-            run = false;
-            break;
         }
+
+    } catch (char const *) {
+        // ReadIncomingMsg has logged the reason and reported the router as disconnected
+
+    } catch (const std::exception &e) {
+        /*
+         * For instance an error of the message bus. It ends this session only: an exception
+         *  that leaves the thread would end openbmpd and the sessions of all other routers.
+         */
+        LOG_ERR("%s: BMP reader stopped by an unexpected error: %s", client->c_ip, e.what());
+
+#ifndef __APPLE__
+    } catch (abi::__forced_unwind&) {
+        run = false;
+        throw;
+#endif
+
+    } catch (...) {
+        LOG_ERR("%s: BMP reader stopped by an unknown error", client->c_ip);
     }
+
+    // Tell the owner of the client socket that the stream is done; it closes the connection
+    run = false;
 }
 
 /**
  * Read messages from BMP stream
  *
  * BMP routers send BMP/BGP messages, this method reads and parses those.
+ *
+ * The descriptors of the client belong to the caller: this method reads from them, but
+ * it never closes them, not on an error and not on a termination message either.
  *
  * \param [in]  client      Client information pointer
  * \param [in]  mbus_ptr     The database pointer referencer - DB should be already initialized
@@ -100,15 +127,13 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
     bool rval = true;
     string peer_info_key;
 
-    parseBGP *pBGP;                                 // Pointer to BGP parser
-
     int read_fd = client->pipe_sock > 0 ? client->pipe_sock : client->c_sock;
 
     // Data storage structures
     MsgBusInterface::obj_bgp_peer p_entry;
 
     // Initialize the parser for BMP messages
-    parseBMP *pBMP = new parseBMP(logger, &p_entry);    // handler for BMP messages
+    std::unique_ptr<parseBMP> pBMP(new parseBMP(logger, &p_entry));    // handler for BMP messages
 
     if (cfg->debug_bmp) {
         enableDebug();
@@ -124,6 +149,8 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
 
     // Setup the router record table object
     memcpy(r_object.ip_addr, client->c_ip, sizeof(client->c_ip));
+
+    std::unique_ptr<parseBGP> pBGP;                 // BGP parser, freed after each use
 
     try {
         bmp_type = pBMP->handleMessage(read_fd);
@@ -168,8 +195,8 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
 
 
                     // Prepare the BGP parser
-                    pBGP = new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
-                                        &peer_info_map[peer_info_key]);
+                    pBGP.reset(new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
+                                            &peer_info_map[peer_info_key]));
 
                     if (cfg->debug_bgp)
                        pBGP->enableDebug();
@@ -205,7 +232,7 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
                         }
                     }
 
-                    delete pBGP;            // Free the bgp parser after each use.
+                    pBGP.reset();           // Free the bgp parser after each use.
 
                     // Add event to the database
                     mbus_ptr->update_Peer(p_entry, NULL, &down_event, mbus_ptr->PEER_ACTION_DOWN);
@@ -234,8 +261,8 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
                     peer_info_map[peer_info_key].add_path_mismatch_logged = false;
 
                     // Prepare the BGP parser
-                    pBGP = new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
-                                        &peer_info_map[peer_info_key]);
+                    pBGP.reset(new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
+                                            &peer_info_map[peer_info_key]));
 
                     if (cfg->debug_bgp)
                        pBGP->enableDebug();
@@ -244,7 +271,7 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
                     int read = pBGP->handleUpEvent(pBMP->bmp_data, pBMP->bmp_data_len, &up_event);
 
                                         // Free the bgp parser
-                    delete pBGP;
+                    pBGP.reset();
 
                     // Read info TLV data
                     if (read < 0 || static_cast<size_t>(read) > pBMP->bmp_data_len)
@@ -270,8 +297,8 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
                  * Read and parse the the BGP message from the client.
                  *     parseBGP will update mysql directly
                  */
-                pBGP = new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
-                                    &peer_info_map[peer_info_key]);
+                pBGP.reset(new parseBGP(logger, mbus_ptr, &p_entry, (char *)r_object.ip_addr,
+                                        &peer_info_map[peer_info_key]));
 
                 if (cfg->debug_bgp)
                     pBGP->enableDebug();
@@ -292,7 +319,7 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
 		        cfg->router_baseline_time[str] = 1.2 * (now.tv_sec - client->startTime.tv_sec);  //20% buffer for baseline time 
 		    }		
 		}
-                delete pBGP;
+                pBGP.reset();
 
                 break;
             }
@@ -340,7 +367,6 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
 
                 LOG_INFO("Proceeding to disconnect router");
                 mbus_ptr->update_Router(r_object, mbus_ptr->ROUTER_ACTION_TERM);
-                close(client->c_sock);
 
                 rval = false;                           // Indicate connection is closed
                 break;
@@ -352,15 +378,11 @@ bool BMPReader::ReadIncomingMsg(BMPListener::ClientInfo *client, MsgBusInterface
         LOG_INFO("%s: Caught: %s", client->c_ip, str);
         disconnect(client, mbus_ptr, parseBMP::TERM_REASON_OPENBMP_CONN_ERR, str);
 
-        delete pBMP;                    // Make sure to free the resource
         throw str;
     }
     
     // Send BMP RAW packet data
     mbus_ptr->send_bmp_raw(router_hash_id, p_entry, pBMP->bmp_packet, pBMP->bmp_packet_len);
-
-    // Free the bmp parser
-    delete pBMP;
 
     return rval;
 }
@@ -394,9 +416,10 @@ bool BMPReader::checkRIBdumpRate(uint32_t timeStamp, int ribSeq) {
 }
 
 /**
- * disconnect/close bmp stream
+ * disconnect bmp stream
  *
- * Closes the BMP stream and disconnects router as needed
+ * Reports the router as disconnected. The client socket stays open: it belongs to the
+ * caller's side (the client thread), which closes it once the BMP reader has ended.
  *
  * \param [in]  client      Client information pointer
  * \param [in]  mbus_ptr     The database pointer referencer - DB should be already initialized
@@ -416,9 +439,6 @@ void BMPReader::disconnect(BMPListener::ClientInfo *client, MsgBusInterface *mbu
         snprintf(r_object.term_reason_text, sizeof(r_object.term_reason_text), "%s", reason_text);
 
     mbus_ptr->update_Router(r_object, mbus_ptr->ROUTER_ACTION_TERM);
-
-    close(client->c_sock);
-    client->c_sock = 0;
 }
 
 

@@ -84,6 +84,41 @@ cc_test(
     ],
 )
 
+# The client thread and the Redis message bus, built against the stand-in for
+# sonic-swss-common in Server/tests/fakes, which has to come first on the include path.
+# close() is wrapped so that the tests see every close of a descriptor, and
+# socketpair() so that a test can make the socket pair of a session small.
+cc_test(
+    name = "bmp_client_thread_test",
+    srcs = [
+        "Server/src/Config.cpp",
+        "Server/src/Logger.cpp",
+        "Server/src/RedisManager.cpp",
+        "Server/src/bmp/BMPReader.cpp",
+        "Server/src/bmp/parseBMP.cpp",
+        "Server/src/client_thread.cpp",
+        "Server/src/md5.cpp",
+        "Server/src/redis/MsgBusImpl_redis.cpp",
+        "Server/tests/client_thread_test.cpp",
+    ] + glob([
+        "Server/src/*.h",
+        "Server/src/*.hpp",
+        "Server/src/bgp/**/*.cpp",
+        "Server/src/bgp/**/*.h",
+        "Server/src/bmp/*.h",
+        "Server/src/redis/*.h",
+        "Server/tests/fakes/swss/*.h",
+    ]),
+    copts = ["-std=c++14", "-pthread"],
+    includes = ["Server/tests/fakes", "Server/src", "Server/src/bgp", "Server/src/bgp/linkstate", "Server/src/bmp", "Server/src/redis"],
+    linkopts = ["-pthread", "-Wl,--wrap=close", "-Wl,--wrap=socketpair"],
+    local_defines = ["REDIS_ENABLED"],
+    deps = [
+        "@bmp_build_debian//libboost-dev:libboost",
+        "@bmp_build_debian//libyaml-cpp-dev:libyaml-cpp_cc",
+    ],
+)
+
 py_test(
     name = "install_test",
     srcs = ["install_test.py"],

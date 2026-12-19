@@ -11,6 +11,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <thread>
 #include <unistd.h>
 
@@ -24,12 +26,38 @@
 
 
 /**
- * Client thread cancel
+ * Close a descriptor of the client thread and mark it as closed
+ *
+ * @param [in,out] fd   Descriptor to close, set to -1 afterwards
+ */
+static void ClientThread_closeFd(int &fd) {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+/**
+ * Client thread cleanup
+ *
+ * Stops the BMP reader thread and releases the descriptors of the session. It runs when
+ * the client thread ends by itself and as cleanup handler when the thread is canceled.
+ *
+ * The client thread owns the client socket and both ends of the socket pair, and the BMP
+ * reader thread reads from the pair. The kernel can hand out the number of a closed
+ * descriptor again right away, for instance to the connection of another session. So no
+ * descriptor is closed while the BMP reader thread can still use it, and each descriptor
+ * is closed once: stop the reader, join it, then close.
+ *
  * @param arg       Pointer to ClientThreadInfo struct
  */
-void ClientThread_cancel(void *arg) {
+static void ClientThread_cleanup(void *arg) {
     ClientThreadInfo *cInfo = static_cast<ClientThreadInfo *>(arg);
     Logger *logger = cInfo->log;
+    int cancel_state;
+
+    // The steps below must not be cut short by a cancel request
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
 
     if (not cInfo->closing) {
         cInfo->closing = true;
@@ -37,31 +65,36 @@ void ClientThread_cancel(void *arg) {
         LOG_INFO("Thread terminating due to cancel request.");
 
         LOG_INFO("Closing client connection to %s:%s", cInfo->client->c_ip, cInfo->client->c_port);
+    }
 
-        if (cInfo->client->c_sock) {
-            shutdown(cInfo->client->c_sock, SHUT_RDWR);
-            close(cInfo->client->c_sock);
-        }
+    cInfo->bmp_run = false;
 
-        usleep(50000);
+    // End of stream for the BMP reader, which can be waiting for data, and for the client
+    if (cInfo->bmp_write_end_sock >= 0)
+        shutdown(cInfo->bmp_write_end_sock, SHUT_RDWR);
 
-        close(cInfo->client->pipe_sock);
-        close(cInfo->bmp_write_end_sock);
+    if (cInfo->client->c_sock >= 0)
+        shutdown(cInfo->client->c_sock, SHUT_RDWR);
 
+    if (cInfo->bmp_reader_thread != NULL) {
         if (cInfo->bmp_reader_thread->joinable())
             cInfo->bmp_reader_thread->join();
 
-        if (cInfo->bmp_reader_thread != NULL) {
-            delete cInfo->bmp_reader_thread;
-            cInfo->bmp_reader_thread = NULL;
-        }
-#ifndef REDIS_ENABLED
-        if (cInfo->mbus != NULL) {
-            delete cInfo->mbus;
-            cInfo->mbus = NULL;
-        }
-#endif
+        delete cInfo->bmp_reader_thread;
+        cInfo->bmp_reader_thread = NULL;
     }
+
+    // The BMP reader thread is gone, nothing else uses the descriptors
+    ClientThread_closeFd(cInfo->bmp_write_end_sock);
+    ClientThread_closeFd(cInfo->client->pipe_sock);
+    ClientThread_closeFd(cInfo->client->c_sock);
+
+#ifndef REDIS_ENABLED
+    if (cInfo->mbus != NULL) {
+        delete cInfo->mbus;
+        cInfo->mbus = NULL;
+    }
+#endif
 }
 
 /**
@@ -79,22 +112,25 @@ void *ClientThread(void *arg) {
 
     // Setup the client thread info struct
     ClientThreadInfo cInfo;
-#ifndef REDIS_ENABLED
-    cInfo.mbus = NULL;
-#endif
     cInfo.client = &thr->client;
     cInfo.log = thr->log;
-    cInfo.closing = false;
-
-    int sock_fds[2];
-    pollfd pfd;
-    unsigned char *sock_buf = NULL;
+    cInfo.client->pipe_sock = -1;
 
     /*
-     * Setup the cleanup routine for when the thread is canceled.
+     * The BMP reader thread works on rBMP. It is declared before the cleanup routine is
+     *  set up, so that it is still there when the routine stops that thread.
+     */
+    BMPReader rBMP(logger, thr->cfg);
+    std::unique_ptr<unsigned char[]> sock_buf_mem;
+
+    int sock_fds[2] = {-1, -1};
+    pollfd pfd;
+
+    /*
+     * Setup the cleanup routine for when the thread ends or is canceled.
      *  A thread is only canceled if openbmpd is terminated.
      */
-    pthread_cleanup_push(ClientThread_cancel, &cInfo);
+    pthread_cleanup_push(ClientThread_cleanup, &cInfo);
 
     try {
 #ifndef REDIS_ENABLED
@@ -108,29 +144,30 @@ void *ClientThread(void *arg) {
         cInfo.redis = std::make_shared<MsgBusImpl_redis>(logger, thr->cfg, cInfo.client);
         cInfo.redis->ResetAllTables();
 #endif
-        BMPReader rBMP(logger, thr->cfg);
         LOG_INFO("Thread started to monitor BMP from router %s using socket %d buffer in bytes = %u",
                 cInfo.client->c_ip, cInfo.client->c_sock, thr->cfg->bmp_buffer_size);
 
         // Buffer client socket using pipe
-        socketpair(PF_LOCAL, SOCK_STREAM, 0, sock_fds);
+        if (socketpair(PF_LOCAL, SOCK_STREAM, 0, sock_fds) < 0)
+            throw "Unable to create the socket pair for the BMP reader";
+
         cInfo.bmp_write_end_sock = sock_fds[1];
         cInfo.client->pipe_sock = sock_fds[0];
 
         /*
          * Create and start the reader thread to monitor the pipe fd (read end)
          */
-        bool bmp_run = true;
 #ifndef REDIS_ENABLED
         //cInfo.bmp_reader_thread = new std::thread([&] {rBMP.readerThreadLoop(bmp_run,cInfo.client,
-        cInfo.bmp_reader_thread = new std::thread(&BMPReader::readerThreadLoop, &rBMP, std::ref(bmp_run), cInfo.client,
+        cInfo.bmp_reader_thread = new std::thread(&BMPReader::readerThreadLoop, &rBMP, std::ref(cInfo.bmp_run), cInfo.client,
                                                                              (MsgBusInterface *)cInfo.mbus );
 #else
-        cInfo.bmp_reader_thread = new std::thread(&BMPReader::readerThreadLoop, &rBMP, std::ref(bmp_run), cInfo.client,
+        cInfo.bmp_reader_thread = new std::thread(&BMPReader::readerThreadLoop, &rBMP, std::ref(cInfo.bmp_run), cInfo.client,
                                                                              (MsgBusInterface *)cInfo.redis.get());
 #endif
         // Variables to handle circular buffer
-        sock_buf = new unsigned char[thr->cfg->bmp_buffer_size];
+        sock_buf_mem.reset(new unsigned char[thr->cfg->bmp_buffer_size]);
+        unsigned char *sock_buf = sock_buf_mem.get();
         int bytes_read = 0;
         int write_buf_pos = 0;
         int read_buf_pos = 0;
@@ -140,8 +177,10 @@ void *ClientThread(void *arg) {
 
         /*
          * monitor and buffer the client socket
+         *  The loop only ends the session. The cleanup routine closes the descriptors
+         *  when the BMP reader thread has ended.
          */
-        while (bmp_run) {
+        while (cInfo.bmp_run) {
 
             if ((wrap_state and (write_buf_pos + 1) < read_buf_pos) or
                     (not wrap_state and write_buf_pos < thr->cfg->bmp_buffer_size)) {
@@ -151,8 +190,8 @@ void *ClientThread(void *arg) {
                 pfd.revents = 0;
 
                 // Attempt to read from socket
-                if (poll(&pfd, 1, 5)) {
-                    if (pfd.revents & POLLHUP or pfd.revents & POLLERR) {
+                if (poll(&pfd, 1, 5) > 0) {
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
                         bytes_read = 0;                     // Indicate to close the connection
 
                     } else {
@@ -166,14 +205,7 @@ void *ClientThread(void *arg) {
                     }
 
                     if (bytes_read <= 0) {
-                        close(sock_fds[0]);
-                        close(sock_fds[1]);
-                        close(cInfo.client->c_sock);
-
-                        bmp_run = false;
-                        //cInfo.bmp_reader_thread->join();
-                        //delete cInfo.bmp_reader_thread;
-                        //cInfo.bmp_reader_thread = NULL;
+                        cInfo.bmp_run = false;
                         break;
                     }
                     else {
@@ -210,29 +242,30 @@ void *ClientThread(void *arg) {
                 pfd.revents = 0;
 
                 // Attempt to write buffer to bmp reader
-                if (poll(&pfd, 1, 10)) {
+                if (poll(&pfd, 1, 10) > 0) {
 
-                    if (pfd.revents & POLLHUP or pfd.revents & POLLERR) {
-                        close(sock_fds[0]);
-                        close(sock_fds[1]);
-                        close(cInfo.client->c_sock);
-
-                        bmp_run = false;
-                        //cInfo.bmp_reader_thread->join();
-                        //delete cInfo.bmp_reader_thread;
-                        //cInfo.bmp_reader_thread = NULL;
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                        cInfo.bmp_run = false;
                         break;
                     }
 
+                    /*
+                     * Never wait in the write: with a small send buffer it can take more than
+                     *  the buffer has room for, and if the BMP reader has ended meanwhile, nobody
+                     *  makes room again. A short or refused write is tried again in the next
+                     *  round, after the loop has looked at bmp_run.
+                     */
                     if (not wrap_state) // Write buffer is a head of read in terms of buffer pointer
-                        bytes_read = write(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
-                                           (write_buf_pos - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
-                                           CLIENT_WRITE_BUFFER_BLOCK_SIZE : (write_buf_pos - read_buf_pos));
+                        bytes_read = send(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
+                                          (write_buf_pos - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
+                                          CLIENT_WRITE_BUFFER_BLOCK_SIZE : (write_buf_pos - read_buf_pos),
+                                          MSG_DONTWAIT);
 
                     else // Read buffer is ahead of write in terms of buffer pointer
-                        bytes_read = write(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
-                                           (thr->cfg->bmp_buffer_size - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
-                                           CLIENT_WRITE_BUFFER_BLOCK_SIZE : (thr->cfg->bmp_buffer_size - read_buf_pos));
+                        bytes_read = send(cInfo.bmp_write_end_sock, sock_buf_read_ptr,
+                                          (thr->cfg->bmp_buffer_size - read_buf_pos) > CLIENT_WRITE_BUFFER_BLOCK_SIZE ?
+                                          CLIENT_WRITE_BUFFER_BLOCK_SIZE : (thr->cfg->bmp_buffer_size - read_buf_pos),
+                                          MSG_DONTWAIT);
 
                     if (bytes_read > 0) {
                         sock_buf_read_ptr += bytes_read;
@@ -252,48 +285,29 @@ void *ClientThread(void *arg) {
 
     } catch (char const *str) {
         LOG_INFO("%s: %s - Thread for sock [%d] ended", cInfo.client->c_ip, str, cInfo.client->c_sock);
-        close(sock_fds[0]);
-        close(sock_fds[1]);
 #ifndef __APPLE__
     } catch (abi::__forced_unwind&) {
-        close(sock_fds[0]);
-        close(sock_fds[1]);
+        // The thread is canceled, the cleanup routine runs next
         throw;
 #endif
 
+    } catch (const std::exception &e) {
+        LOG_ERR("%s: Thread for sock [%d] ended abnormally: %s", cInfo.client->c_ip, cInfo.client->c_sock, e.what());
+
     } catch (...) {
         LOG_INFO("%s: Thread for sock [%d] ended abnormally: ", cInfo.client->c_ip, cInfo.client->c_sock);
-        close(sock_fds[0]);
-        close(sock_fds[1]);
     }
 
-    if (sock_buf != NULL)
-        delete[] sock_buf;
-
-    pthread_cleanup_pop(0);
-
-    // Indicate that we are no longer running
+    /*
+     * The session is over. The thread counts as not running from here on, before the cleanup
+     *  starts: the signal handler of openbmpd then leaves this thread alone instead of waiting
+     *  for the steps below, which take as long as the BMP reader and the message bus need.
+     */
     thr->running = false;
 
-    if (not cInfo.closing) {
-        cInfo.closing = true;
-
-        // Close/shutdown message bus so that it sends a term message
-        if (cInfo.bmp_reader_thread != NULL and cInfo.bmp_reader_thread->joinable())
-            cInfo.bmp_reader_thread->join();
-
-        if (cInfo.bmp_reader_thread != NULL) {
-            delete cInfo.bmp_reader_thread;
-            cInfo.bmp_reader_thread = NULL;
-        }
-
-#ifndef REDIS_ENABLED
-        if (cInfo.mbus != NULL) {
-            delete cInfo.mbus;
-            cInfo.mbus = NULL;
-        }
-#endif
-    }
+    // Stop the BMP reader thread and close the descriptors
+    cInfo.closing = true;
+    pthread_cleanup_pop(1);
 
     // Exit the thread
     pthread_exit(NULL);
