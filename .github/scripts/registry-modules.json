@@ -1,0 +1,17 @@
+{
+  "sonic-bmp": {
+    "repository": "sonic-net/sonic-bmp",
+    "branch": "master",
+    "workflow": ".github/workflows/bazel.yml",
+    "adapter": "reviewed",
+    "architectures": [
+      "amd64"
+    ],
+    "legacy_repository": "securely1g/sonic-bmp",
+    "mode": "native",
+    "patches": [
+      "0001-module-version.patch"
+    ],
+    "overlay": []
+  }
+}
